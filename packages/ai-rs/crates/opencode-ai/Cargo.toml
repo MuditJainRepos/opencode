@@ -21,10 +21,19 @@ default = [
   "rustls-ring",
   "anthropic",
   "anthropic-compatible",
+  "assemblyai",
+  "cartesia",
+  "deepgram",
+  "elevenlabs",
+  "google",
+  "google-vertex",
+  "openai",
   "openai-compatible",
   "opencode",
   "embedding",
   "decision",
+  "speech",
+  "transcription",
 ]
 
 # Transport & TLS
@@ -43,11 +52,20 @@ websocket = []
 decision = []
 embedding = []
 experimental = []
+speech = []
+transcription = []
 
 # Protocols & Providers (parallel PRs add one feature per provider/protocol)
 anthropic = []
 anthropic-compatible = []
+assemblyai = ["transcription"]
 baseten = ["openai-compatible", "decision"]
+cartesia = ["speech"]
+deepgram = ["speech", "transcription"]
+elevenlabs = ["speech", "transcription"]
+google = []
+google-vertex = ["google"]
+openai = []
 openai-compatible = []
 opencode = ["anthropic", "openai-compatible"]
 typesafe-ai = ["decision"]
