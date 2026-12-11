@@ -709,7 +709,11 @@ impl ProviderBuilder {
             for api in apis {
                 if !seen.insert(api.name().to_owned()) {
                     return Err(AiError::new(AiErrorReason::ProviderConfiguration {
-                        message: format!("Provider `{}` lists API `{}` twice", self.id, api.name()),
+                        message: format!(
+                            "{} defines duplicate API name \"{}\"",
+                            self.id,
+                            api.name()
+                        ),
                         provider: self.id,
                     }));
                 }
@@ -732,6 +736,17 @@ impl ProviderBuilder {
 }
 
 fn merge_capabilities(base: &Capabilities, overlay: &Capabilities) -> Capabilities {
+    let tools = match (&base.tools, &overlay.tools) {
+        (Some(b), Some(o)) => Some(crate::schema::options::ToolCapabilities {
+            strict: o.strict.or(b.strict),
+            freeform: o.freeform.clone().or_else(|| b.freeform.clone()),
+            updates: o.updates.clone().or_else(|| b.updates.clone()),
+            async_tools: o.async_tools.or(b.async_tools),
+        }),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), None) => Some(b.clone()),
+        (None, None) => None,
+    };
     Capabilities {
         store: overlay.store.or(base.store),
         stream_usage: overlay.stream_usage.or(base.stream_usage),
@@ -755,6 +770,7 @@ fn merge_capabilities(base: &Capabilities, overlay: &Capabilities) -> Capabiliti
         temperature: overlay.temperature.or(base.temperature),
         top_p: overlay.top_p.or(base.top_p),
         top_k: overlay.top_k.or(base.top_k),
+        tools,
     }
 }
 
@@ -773,6 +789,7 @@ fn merge_compatibility(base: &Compatibility, overlay: &Compatibility) -> Compati
             .or(base.require_assistant_content),
         zai_tool_stream: overlay.zai_tool_stream.or(base.zai_tool_stream),
         media_input: overlay.media_input.or(base.media_input),
+        sanitizer: overlay.sanitizer.or(base.sanitizer),
     }
 }
 

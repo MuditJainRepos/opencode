@@ -4,7 +4,7 @@
 //! OpenAI-compatible hosts (TogetherAI, Cerebras, DeepInfra, Gemini OpenAI endpoint,
 //! Ollama, vLLM, ...), and OpenCode Zen/Go Chat routes.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -14,13 +14,12 @@ use serde_json::{Map, Value, json};
 use crate::api::{Api, LanguageProtocol};
 use crate::classify::reported_code;
 use crate::error::{AiError, AiErrorReason, ProviderProblem, Result};
-use crate::protocols::shared::{
-    flatten_tools, json_number_f64, subtract_tokens, sum_tokens, tool_call_from_json_text,
-};
+use crate::protocols::openai_freeform::{self, CustomTool};
+use crate::protocols::shared::{flatten_tools, json_number_f64, subtract_tokens, sum_tokens};
+use crate::protocols::tool_stream::{ToolStreamDelta, ToolStreamState};
 use crate::schema::events::{
     EventStream, FinishEvent, RawEvent, ReasoningDeltaEvent, ReasoningEndEvent,
-    ReasoningStartEvent, StreamEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
-    ToolInputDeltaEvent, ToolInputEndEvent, ToolInputStartEvent, Usage,
+    ReasoningStartEvent, StreamEvent, TextDeltaEvent, TextEndEvent, TextStartEvent, Usage,
 };
 use crate::schema::finish::{FinishDetails, FinishReason};
 use crate::schema::messages::{
@@ -98,6 +97,14 @@ impl LanguageProtocol for OpenAiChatProtocol {
             .model
             .capabilities()
             .strict_tools
+            .or_else(|| {
+                request
+                    .model
+                    .capabilities()
+                    .tools
+                    .as_ref()
+                    .and_then(|t| t.strict)
+            })
             .unwrap_or_else(|| detect_supports_strict_mode(provider, base_url));
         let zai_tool_stream = request
             .model
@@ -105,11 +112,12 @@ impl LanguageProtocol for OpenAiChatProtocol {
             .zai_tool_stream
             .unwrap_or_else(|| detect_zai_tool_stream(provider, base_url, request.model.id()));
 
+        let custom = openai_freeform::tools(request);
         let has_history = has_tool_history(&request.messages);
         let has_active_tools = !definitions.is_empty();
         let metadata_key = request.model.metadata_key();
 
-        let messages = lower_messages(request, metadata_key)?;
+        let messages = lower_messages(request, metadata_key, &custom)?;
 
         let mut body = Map::new();
         body.insert("model".into(), Value::String(request.model.id().to_owned()));
@@ -118,7 +126,7 @@ impl LanguageProtocol for OpenAiChatProtocol {
         if !definitions.is_empty() {
             let lowered: Vec<Value> = definitions
                 .iter()
-                .map(|t| lower_tool(t, supports_strict_mode))
+                .map(|t| lower_tool(t, supports_strict_mode, custom.get(&t.name)))
                 .collect();
             body.insert("tools".into(), Value::Array(lowered));
         } else if has_history {
@@ -126,7 +134,7 @@ impl LanguageProtocol for OpenAiChatProtocol {
         }
 
         if has_active_tools && let Some(choice) = &request.tool_choice {
-            body.insert("tool_choice".into(), lower_tool_choice(choice));
+            body.insert("tool_choice".into(), lower_tool_choice(choice, &custom));
         }
 
         body.insert("stream".into(), Value::Bool(true));
@@ -183,6 +191,7 @@ impl LanguageProtocol for OpenAiChatProtocol {
                 .compatibility()
                 .require_finish_reason
                 .unwrap_or(true),
+            openai_freeform::tools(request),
         );
         let sse = SseStream::new(
             response.body,
@@ -361,7 +370,31 @@ fn has_tool_history(messages: &[Message]) -> bool {
     })
 }
 
-fn lower_tool(tool: &ToolDefinition, supports_strict_mode: bool) -> Value {
+fn lower_tool(
+    tool: &ToolDefinition,
+    supports_strict_mode: bool,
+    custom: Option<&CustomTool>,
+) -> Value {
+    if let Some(custom) = custom {
+        let format = match openai_freeform::grammar(custom) {
+            Some(grammar) => json!({
+                "type": "grammar",
+                "grammar": {
+                    "syntax": grammar.syntax,
+                    "definition": grammar.definition,
+                }
+            }),
+            None => json!({ "type": "text" }),
+        };
+        return json!({
+            "type": "custom",
+            "custom": {
+                "name": tool.name,
+                "description": openai_freeform::description(tool, custom),
+                "format": format,
+            }
+        });
+    }
     let mut function = Map::new();
     function.insert("name".into(), Value::String(tool.name.clone()));
     function.insert(
@@ -381,13 +414,17 @@ fn lower_tool(tool: &ToolDefinition, supports_strict_mode: bool) -> Value {
     Value::Object(out)
 }
 
-fn lower_tool_choice(choice: &ToolChoice) -> Value {
+fn lower_tool_choice(choice: &ToolChoice, custom: &BTreeMap<String, CustomTool>) -> Value {
     match choice {
         ToolChoice::Auto { .. } => Value::String("auto".into()),
         ToolChoice::None => Value::String("none".into()),
         ToolChoice::Required { .. } => Value::String("required".into()),
         ToolChoice::Tool { name, .. } => {
-            json!({ "type": "function", "function": { "name": name } })
+            if custom.contains_key(name) {
+                json!({ "type": "custom", "custom": { "name": name } })
+            } else {
+                json!({ "type": "function", "function": { "name": name } })
+            }
         }
     }
 }
@@ -442,7 +479,11 @@ fn lower_native_options(
     }
 }
 
-fn lower_messages(request: &Request, metadata_key: &str) -> Result<Vec<Value>> {
+fn lower_messages(
+    request: &Request,
+    metadata_key: &str,
+    custom: &BTreeMap<String, CustomTool>,
+) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     if !request.system.is_empty() {
         let text = request
@@ -523,7 +564,12 @@ fn lower_messages(request: &Request, metadata_key: &str) -> Result<Vec<Value>> {
                             }
                         }
                         AssistantContentPart::ToolCall(call) => {
-                            tool_calls.push(lower_tool_call(call, metadata_key, is_mistral));
+                            tool_calls.push(lower_tool_call(
+                                call,
+                                metadata_key,
+                                is_mistral,
+                                custom,
+                            ));
                         }
                         _ => {}
                     }
@@ -583,13 +629,32 @@ fn normalize_tool_call_id(id: &str, is_mistral: bool) -> String {
     cleaned
 }
 
-fn lower_tool_call(call: &ToolCallPart, metadata_key: &str, is_mistral: bool) -> Value {
+fn lower_tool_call(
+    call: &ToolCallPart,
+    metadata_key: &str,
+    is_mistral: bool,
+    custom: &BTreeMap<String, CustomTool>,
+) -> Value {
+    let id = normalize_tool_call_id(&call.id, is_mistral);
+    if let Some(custom_tool) = custom.get(&call.name) {
+        let header = call
+            .native
+            .as_ref()
+            .and_then(|m| m.get(metadata_key))
+            .and_then(|m| m.get("header"))
+            .and_then(Value::as_str);
+        return json!({
+            "id": id,
+            "type": "custom",
+            "custom": {
+                "name": call.name,
+                "input": openai_freeform::to_raw(custom_tool, &call.input, header),
+            }
+        });
+    }
     let arguments = serde_json::to_string(&call.input).unwrap_or_else(|_| "{}".to_owned());
     let mut obj = Map::new();
-    obj.insert(
-        "id".into(),
-        Value::String(normalize_tool_call_id(&call.id, is_mistral)),
-    );
+    obj.insert("id".into(), Value::String(id));
     obj.insert("type".into(), Value::String("function".into()));
     obj.insert(
         "function".into(),
@@ -718,14 +783,6 @@ struct WireChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ActiveTool {
-    id: String,
-    name: String,
-    arguments: String,
-    extra_content: Option<Value>,
-}
-
 #[derive(Debug, Default)]
 struct PendingTool {
     id: Option<String>,
@@ -743,7 +800,9 @@ struct ParserState {
     text_ended: bool,
     reasoning_started: bool,
     reasoning_ended: bool,
-    tools: BTreeMap<usize, ActiveTool>,
+    custom: BTreeMap<String, CustomTool>,
+    custom_calls: BTreeSet<usize>,
+    tools: ToolStreamState<usize>,
     pending_tools: BTreeMap<usize, PendingTool>,
     finished_tool_events: Vec<StreamEvent>,
     next_tool_index: usize,
@@ -758,6 +817,7 @@ impl ParserState {
         metadata_key: String,
         configured_reasoning_field: Option<String>,
         require_finish_reason: bool,
+        custom: BTreeMap<String, CustomTool>,
     ) -> Self {
         Self {
             metadata_key,
@@ -768,7 +828,9 @@ impl ParserState {
             text_ended: false,
             reasoning_started: false,
             reasoning_ended: false,
-            tools: BTreeMap::new(),
+            custom,
+            custom_calls: BTreeSet::new(),
+            tools: ToolStreamState::empty(),
             pending_tools: BTreeMap::new(),
             finished_tool_events: Vec::new(),
             next_tool_index: 0,
@@ -890,7 +952,7 @@ impl ParserState {
                     ));
                 }
                 if !self.tools.is_empty() {
-                    let flushed = self.flush_tools();
+                    let flushed = self.flush_tools()?;
                     self.finished_tool_events.extend(flushed);
                 }
             }
@@ -928,33 +990,64 @@ impl ParserState {
         self.next_tool_index = self.next_tool_index.max(index + 1);
 
         let func = obj.get("function").and_then(Value::as_object);
-        let name = func
+        let custom_delta = obj.get("custom").and_then(Value::as_object);
+        let delta_name = func
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let args = func
-            .and_then(|f| f.get("arguments"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                custom_delta
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        let resolved_name = self
+            .tools
+            .tools
+            .get(&index)
+            .map(|t| t.name.as_str())
+            .or_else(|| {
+                self.pending_tools
+                    .get(&index)
+                    .and_then(|p| p.name.as_deref())
+            })
+            .or(delta_name);
+
+        let opening_custom = custom_delta.is_some() && self.custom_calls.insert(index);
+        let fragment: String = if let Some(c) = custom_delta {
+            let raw = c.get("input").and_then(Value::as_str).unwrap_or("");
+            if opening_custom {
+                let def = resolved_name.and_then(|n| self.custom.get(n));
+                openai_freeform::stream_start(def, raw)
+            } else {
+                openai_freeform::stream_delta(raw)
+            }
+        } else {
+            func.and_then(|f| f.get("arguments"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+
         let extra = obj
             .get("extra_content")
             .filter(|v| is_valid_extra_content(v))
             .cloned();
 
-        if let Some(active) = self.tools.get_mut(&index) {
-            if !args.is_empty() {
-                active.arguments.push_str(args);
-                events.push(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
-                    id: active.id.clone(),
-                    name: active.name.clone(),
-                    namespace: None,
-                    text: args.to_owned(),
-                    input: None,
-                }));
-            }
-            if active.extra_content.is_none() && extra.is_some() {
-                active.extra_content = extra;
-            }
+        if self.tools.tools.contains_key(&index) {
+            let native = self.tool_native(extra.as_ref());
+            let emitted = self.tools.append_or_start(
+                ADAPTER,
+                index,
+                ToolStreamDelta {
+                    id: tc_id,
+                    name: delta_name,
+                    text: &fragment,
+                    native,
+                },
+                "OpenAI Chat tool call delta is missing id or name",
+            )?;
+            events.extend(emitted);
             return Ok(());
         }
 
@@ -963,41 +1056,31 @@ impl ParserState {
             pending.id = tc_id.map(str::to_owned);
         }
         if pending.name.is_none() {
-            pending.name = name.map(str::to_owned);
+            pending.name = delta_name.map(str::to_owned);
         }
-        pending.arguments.push_str(args);
+        pending.arguments.push_str(&fragment);
         if pending.extra_content.is_none() && extra.is_some() {
             pending.extra_content = extra;
         }
 
-        if let (Some(id), Some(name)) = (pending.id.clone(), pending.name.clone()) {
-            let pending = self.pending_tools.remove(&index).unwrap();
+        if pending.id.is_some()
+            && pending.name.is_some()
+            && let Some(pending) = self.pending_tools.remove(&index)
+            && let (Some(id), Some(name)) = (pending.id, pending.name)
+        {
             let native = self.tool_native(pending.extra_content.as_ref());
-            events.push(StreamEvent::ToolInputStart(ToolInputStartEvent {
-                id: id.clone(),
-                name: name.clone(),
-                namespace: None,
-                provider_executed: None,
-                native,
-            }));
-            if !pending.arguments.is_empty() {
-                events.push(StreamEvent::ToolInputDelta(ToolInputDeltaEvent {
-                    id: id.clone(),
-                    name: name.clone(),
-                    namespace: None,
-                    text: pending.arguments.clone(),
-                    input: None,
-                }));
-            }
-            self.tools.insert(
+            let emitted = self.tools.append_or_start(
+                ADAPTER,
                 index,
-                ActiveTool {
-                    id,
-                    name,
-                    arguments: pending.arguments,
-                    extra_content: pending.extra_content,
+                ToolStreamDelta {
+                    id: Some(&id),
+                    name: Some(&name),
+                    text: &pending.arguments,
+                    native,
                 },
-            );
+                "OpenAI Chat tool call delta is missing id or name",
+            )?;
+            events.extend(emitted);
         }
 
         Ok(())
@@ -1005,7 +1088,7 @@ impl ParserState {
 
     fn find_tool_index_by_id(&self, id: Option<&str>) -> Option<usize> {
         let id = id?;
-        if let Some((&idx, _)) = self.tools.iter().find(|(_, t)| t.id == id) {
+        if let Some((&idx, _)) = self.tools.tools.iter().find(|(_, t)| t.id == id) {
             return Some(idx);
         }
         self.pending_tools
@@ -1057,27 +1140,17 @@ impl ParserState {
         }
     }
 
-    fn flush_tools(&mut self) -> Vec<StreamEvent> {
-        let tools = std::mem::take(&mut self.tools);
-        let mut out = Vec::with_capacity(tools.len() * 2);
-        for (_, tool) in tools {
-            let native = self.tool_native(tool.extra_content.as_ref());
-            out.push(StreamEvent::ToolInputEnd(ToolInputEndEvent {
-                id: tool.id.clone(),
-                name: tool.name.clone(),
-                namespace: None,
-                native: native.clone(),
-            }));
-            out.push(tool_call_from_json_text(
-                tool.id,
-                tool.name,
-                None,
-                tool.arguments,
-                None,
-                native,
-            ));
-        }
-        out
+    fn flush_tools(&mut self) -> Result<Vec<StreamEvent>> {
+        let custom_keys: Vec<usize> = std::mem::take(&mut self.custom_calls).into_iter().collect();
+        let mut out = openai_freeform::close(
+            &mut self.tools,
+            &custom_keys,
+            &self.custom,
+            &self.metadata_key,
+            None,
+        );
+        out.extend(self.tools.finish_all(ADAPTER)?);
+        Ok(out)
     }
 
     fn finalize(&mut self) -> Result<Vec<StreamEvent>> {
@@ -1102,13 +1175,13 @@ impl ParserState {
         self.close_text(&mut events);
 
         if self.finish.is_none() && !self.tools.is_empty() {
-            let flushed = self.flush_tools();
+            let flushed = self.flush_tools()?;
             self.finished_tool_events.extend(flushed);
         }
         let tool_events = std::mem::take(&mut self.finished_tool_events);
         let has_tool_calls = tool_events
             .iter()
-            .any(|e| matches!(e, StreamEvent::ToolCall(_)));
+            .any(|e| matches!(e, StreamEvent::ToolCall(_) | StreamEvent::ToolInputError(_)));
         events.extend(tool_events);
 
         let mut finish = self.finish.take().unwrap_or_else(|| {

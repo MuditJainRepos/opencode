@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::schema::events::{StreamEvent, TextResponse, Usage};
+use crate::schema::events::{StreamEvent, TextResponse, ToolInputErrorEvent, Usage};
 use crate::schema::finish::{FinishDetails, PartialResponse};
 use crate::schema::media::MediaAsset;
 use crate::schema::messages::{
@@ -23,6 +23,7 @@ struct ContentSlot {
 pub struct ResponseFold {
     saw_non_step_start: bool,
     content: Vec<AssistantContentPart>,
+    invalid_inputs: Vec<ToolInputErrorEvent>,
     usage: Option<Usage>,
     finish: Option<FinishDetails>,
     text_slots: HashMap<String, ContentSlot>,
@@ -82,6 +83,7 @@ impl ResponseFold {
                         name: ev.name,
                         namespace: ev.namespace,
                         result: ev.result,
+                        running: None,
                         provider_executed: ev.provider_executed,
                         cache: None,
                         native: ev.native,
@@ -107,11 +109,13 @@ impl ResponseFold {
                 }
                 self.finish = Some(ev.finish);
             }
+            StreamEvent::ToolInputError(ev) => {
+                self.invalid_inputs.push(ev);
+            }
             StreamEvent::StepStart(_)
             | StreamEvent::ToolInputStart(_)
             | StreamEvent::ToolInputDelta(_)
             | StreamEvent::ToolInputEnd(_)
-            | StreamEvent::ToolInputError(_)
             | StreamEvent::Raw(_) => {}
         }
     }
@@ -126,6 +130,32 @@ impl ResponseFold {
         })
     }
 
+    /// Consume this fold and return both the completed [`TextResponse`] and any malformed tool-input events.
+    pub fn into_parts(self) -> (Option<TextResponse>, Vec<ToolInputErrorEvent>) {
+        let invalid = self.invalid_inputs;
+        let response = self.finish.map(|finish| TextResponse {
+            message: AssistantMessage::new(self.content),
+            usage: self.usage,
+            finish,
+        });
+        (response, invalid)
+    }
+
+    /// Borrow accumulated malformed tool-input events from this step.
+    pub fn invalid_inputs(&self) -> &[ToolInputErrorEvent] {
+        &self.invalid_inputs
+    }
+
+    /// Snapshot the assistant message accumulated so far.
+    pub fn assistant_message(&self) -> AssistantMessage {
+        AssistantMessage::new(self.content.clone())
+    }
+
+    /// Borrow the latest usage observed in this step.
+    pub fn usage(&self) -> Option<&Usage> {
+        self.usage.as_ref()
+    }
+
     /// Output arrived before a failure, or `None` if nothing meaningful arrived yet.
     pub fn partial(&self) -> Option<PartialResponse> {
         if !self.saw_non_step_start {
@@ -133,6 +163,13 @@ impl ResponseFold {
         }
         let msg = AssistantMessage::new(self.content.clone());
         Some(PartialResponse { text: msg.text() })
+    }
+
+    /// Build a [`PartialResponse`] directly from an [`AssistantMessage`].
+    pub fn partial_of(message: &AssistantMessage) -> PartialResponse {
+        PartialResponse {
+            text: message.text(),
+        }
     }
 
     fn ensure_text(&mut self, id: &str, native: Option<NativeMetadata>) {

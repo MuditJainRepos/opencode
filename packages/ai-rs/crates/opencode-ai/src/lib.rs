@@ -10,20 +10,28 @@
 //! - **Open by default:** unknown `native` keys pass through unchanged on every API.
 
 pub mod api;
+pub(crate) mod async_tools;
 pub mod auth;
 pub mod classify;
 pub mod client;
 pub mod error;
 #[cfg(feature = "experimental")]
 pub mod experimental;
+pub mod loop_runner;
 pub mod media;
+pub(crate) mod partial_json;
 pub mod protocols;
 pub mod provider;
 pub mod providers;
 pub mod response;
 pub mod schema;
 pub mod secret;
+pub mod tool;
+pub(crate) mod tool_schema;
 pub mod transport;
+
+#[cfg(test)]
+mod tools_unit_tests;
 
 /// Public API constructors (`apis::chat_completions()`, `apis::messages()`, `apis::converse()`, ...).
 pub mod apis {
@@ -44,6 +52,7 @@ pub mod ai {
 
     use crate::client::{Client, RunOptions};
     use crate::error::Result;
+    use crate::loop_runner::{Collected, LoopOptions};
     use crate::schema::events::{EventStream, TextResponse};
     use crate::schema::request::Request;
 
@@ -84,8 +93,13 @@ pub mod ai {
         DEFAULT_CLIENT.stream_with(request, options).await
     }
 
-    /// Fold an [`EventStream`] into a [`TextResponse`].
-    pub async fn collect(stream: EventStream) -> Result<TextResponse> {
+    /// Run a multi-step agent tool loop returning a single provider-neutral [`EventStream`].
+    pub async fn loop_stream(request: Request, options: LoopOptions) -> Result<EventStream> {
+        DEFAULT_CLIENT.loop_stream(request, options).await
+    }
+
+    /// Fold an [`EventStream`] from `stream` or `loop_stream` into a [`Collected`] result.
+    pub async fn collect(stream: EventStream) -> Result<Collected> {
         DEFAULT_CLIENT.collect(stream).await
     }
 
@@ -136,6 +150,7 @@ pub use error::{
     NetworkPhase, NetworkRecovery, ProviderProblem, Result, TimeoutScope, TransportOperation,
     TransportType,
 };
+pub use loop_runner::{Collected, LoopOptions, LoopState};
 #[cfg(feature = "decision")]
 pub use media::decision::{
     ChoiceOption, ChoiceProbability, ChoiceValue, DecisionAnswer, DecisionErrorReason,
@@ -162,14 +177,19 @@ pub use schema::options::{
     CacheHint, CacheHintKind, CacheMessagesPolicy, CachePolicy, CachePolicyObject, CacheTarget,
     Capabilities, ClientTls, Compatibility, DEFAULT_CHUNK_TIMEOUT, DEFAULT_HEADERS_TIMEOUT,
     ExplicitCacheCapability, HttpOptions, MaxTokensField, MediaInput, NativeMetadata,
-    NativeOptions, ReasoningEffort, RequestEncoding, Timeout, TimeoutConfig, ToolUpdateKind,
+    NativeOptions, ReasoningEffort, RequestEncoding, Timeout, TimeoutConfig, ToolCapabilities,
+    ToolSchemaSanitizer, ToolUpdateKind,
 };
 pub use schema::request::Request;
 pub use schema::tools::{
-    ToolChanges, ToolChoice, ToolDefinition, ToolEntry, ToolNamespace, ToolResultContentPart,
-    ToolResultValue,
+    Freeform, FreeformFormat, ToolChanges, ToolChoice, ToolDefinition, ToolEntry, ToolNamespace,
+    ToolResultContentPart, ToolResultValue,
 };
+pub use schemars::JsonSchema;
 pub use secret::Secret;
+pub use tool::{
+    IntoRequestTool, Tool, ToolExecuteContext, ToolFailure, ToolModelOutputInput, TypedToolBuilder,
+};
 pub use transport::{
     ChannelCheckpoint, Continuation, ContinuationAttempt, HttpMiddleware, HttpRequest,
     HttpResponse, MemoryContinuation, Next, Transport, TransportError, WebSocketChannel,

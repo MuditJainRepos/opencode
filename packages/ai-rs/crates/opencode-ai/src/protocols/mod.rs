@@ -25,7 +25,9 @@ pub mod openai_chat;
 pub mod openai_decisions;
 #[cfg(feature = "embedding")]
 pub mod openai_embeddings;
+pub(crate) mod openai_freeform;
 pub mod prepare;
 pub mod shared;
 #[cfg(feature = "decision")]
 pub mod system_one;
+pub(crate) mod tool_stream;

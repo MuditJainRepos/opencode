@@ -55,6 +55,7 @@ pub fn normalize_tool_history(messages: Vec<Message>) -> Vec<Message> {
                     name: call.name,
                     namespace: call.namespace,
                     result: ToolResultValue::error(MISSING_TOOL_RESULT),
+                    running: None,
                     provider_executed: None,
                     cache: None,
                     native: None,
@@ -210,11 +211,12 @@ pub fn plan_tool_updates(mut request: Request, protocol: &dyn LanguageProtocol) 
     }
 
     let protocol_kinds = protocol.tool_update_kinds();
-    let supported: Vec<ToolUpdateKind> = request
-        .model
-        .capabilities()
-        .tool_updates
-        .as_deref()
+    let caps = request.model.capabilities();
+    let supported: Vec<ToolUpdateKind> = caps
+        .tools
+        .as_ref()
+        .and_then(|t| t.updates.as_deref())
+        .or(caps.tool_updates.as_deref())
         .unwrap_or(&[])
         .iter()
         .copied()
@@ -315,6 +317,24 @@ pub fn plan_tool_updates(mut request: Request, protocol: &dyn LanguageProtocol) 
         }
     }
     request.messages = new_messages;
+    request
+}
+
+/// Rewrite the tools each mid-conversation `Message::tools` marker adds.
+pub fn map_tool_updates(
+    mut request: Request,
+    f: impl Fn(&[ToolEntry]) -> Vec<ToolEntry>,
+) -> Request {
+    if !request.messages.iter().any(|m| tools_update(m).is_some()) {
+        return request;
+    }
+    for msg in &mut request.messages {
+        if let Message::System(sys) = msg
+            && let Some(changes) = &mut sys.tools
+        {
+            changes.add = f(&changes.add);
+        }
+    }
     request
 }
 

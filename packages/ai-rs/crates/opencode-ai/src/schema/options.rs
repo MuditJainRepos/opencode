@@ -380,6 +380,28 @@ pub enum MaxTokensField {
     MaxCompletionTokens,
 }
 
+/// Tool schema sanitizer applied before lowering tool definitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolSchemaSanitizer {
+    Gemini,
+    Moonshot,
+    None,
+}
+
+/// Tool-specific capabilities on a model or provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeform: Option<Vec<crate::schema::tools::FreeformFormat>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Vec<ToolUpdateKind>>,
+    #[serde(rename = "async", skip_serializing_if = "Option::is_none")]
+    pub async_tools: Option<bool>,
+}
+
 /// Model/host capability flags read by protocols when lowering requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -414,6 +436,8 @@ pub struct Capabilities {
     pub top_p: Option<bool>,
     #[serde(rename = "topK", skip_serializing_if = "Option::is_none")]
     pub top_k: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolCapabilities>,
 }
 
 /// Where a System One decision host reads media inputs.
@@ -450,4 +474,6 @@ pub struct Compatibility {
     pub zai_tool_stream: Option<bool>,
     #[serde(rename = "mediaInput", skip_serializing_if = "Option::is_none")]
     pub media_input: Option<MediaInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sanitizer: Option<ToolSchemaSanitizer>,
 }

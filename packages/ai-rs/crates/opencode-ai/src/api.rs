@@ -13,7 +13,8 @@ use crate::error::Result;
 use crate::provider::AuthSource;
 use crate::schema::events::EventStream;
 use crate::schema::options::{
-    Capabilities, Compatibility, HttpOptions, NativeOptions, TimeoutConfig, ToolUpdateKind,
+    Capabilities, Compatibility, HttpOptions, NativeOptions, TimeoutConfig, ToolSchemaSanitizer,
+    ToolUpdateKind,
 };
 use crate::schema::request::Request;
 use crate::transport::{BoxFuture, ExecutedResponse, HttpRequest, RequestExecutor};
@@ -93,6 +94,16 @@ pub trait LanguageProtocol: Send + Sync {
     /// Whether this protocol lowers mid-conversation `Message::effort(...)` markers natively.
     fn supports_effort_updates(&self, _request: &Request) -> bool {
         false
+    }
+
+    /// Whether this protocol lowers async tools (`async: true` and `running: true` results).
+    fn supports_async_tools(&self) -> bool {
+        false
+    }
+
+    /// Protocol-level tool schema sanitizer, overridden by model compatibility when set.
+    fn sanitizer(&self) -> Option<ToolSchemaSanitizer> {
+        None
     }
 
     /// Mid-conversation tool update kinds this protocol can emit in place.
