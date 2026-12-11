@@ -23,6 +23,8 @@ default = [
   "anthropic",
   "anthropic-compatible",
   "azure",
+  "google",
+  "google-vertex",
   "openai-compatible",
   "opencode",
   "embedding",
@@ -52,6 +54,8 @@ anthropic = []
 anthropic-compatible = []
 azure = ["anthropic", "openai-compatible"]
 baseten = ["openai-compatible", "decision"]
+google = []
+google-vertex = ["google", "openai-compatible"]
 openai-compatible = []
 opencode = ["anthropic", "openai-compatible"]
 typesafe-ai = ["decision"]
