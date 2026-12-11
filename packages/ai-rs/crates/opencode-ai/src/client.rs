@@ -1,5 +1,6 @@
 //! High-level `Client`, `ClientBuilder`, `RunOptions`, and request compilation / execution.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -7,15 +8,18 @@ use serde_json::Value;
 
 use crate::api::{ApiImpl, CompiledRequest, LanguageProtocol};
 use crate::error::{AiError, AiErrorReason, Result};
+use crate::generation::{Clock, SystemClock};
 use crate::protocols::prepare::{
     apply_cache_policy, apply_effort_updates, normalize_tool_history, plan_tool_updates,
 };
 use crate::protocols::shared::{join_url, with_native};
 use crate::schema::events::{EventStream, TextResponse};
 use crate::schema::finish::FinishReason;
+use crate::schema::media::MediaAsset;
 use crate::schema::options::deep_merge_json;
 use crate::schema::request::Request;
 use crate::schema::tools::ToolChoice;
+use crate::transport::TimedBodyStream;
 use crate::transport::{
     Continuation, HttpMiddleware, HttpRequest, RequestExecutor, Transport, WebSocketConnector,
     WebSocketOptions,
@@ -50,11 +54,12 @@ impl RunOptions {
     }
 }
 
-/// Configured inference client holding an HTTP executor, middleware chain, and optional WS connector.
+/// Configured inference client holding an HTTP executor, middleware chain, injectable clock, and optional WS connector.
 #[derive(Clone)]
 pub struct Client {
     executor: RequestExecutor,
     websocket: Option<Arc<dyn WebSocketConnector>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Client {
@@ -77,6 +82,61 @@ impl Client {
         self.websocket.as_ref()
     }
 
+    pub(crate) fn executor(&self) -> &RequestExecutor {
+        &self.executor
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    /// Access image generation and editing verbs on this client.
+    #[cfg(feature = "image")]
+    pub fn image(&self) -> crate::media::image::ImageClient<'_> {
+        crate::media::image::ImageClient::new(self)
+    }
+
+    /// Access video generation verbs on this client.
+    #[cfg(feature = "video")]
+    pub fn video(&self) -> crate::media::video::VideoClient<'_> {
+        crate::media::video::VideoClient::new(self)
+    }
+
+    /// Read an asset's decoded bytes (downloads `Url` sources once and caches them).
+    pub async fn bytes(&self, asset: &MediaAsset) -> Result<Bytes> {
+        crate::media::io::bytes(self, asset).await
+    }
+
+    /// Read an asset's base64 payload.
+    pub async fn base64(&self, asset: &MediaAsset) -> Result<String> {
+        crate::media::io::base64(self, asset).await
+    }
+
+    /// Read an asset as a `data:<mediaType>;base64,...` URL.
+    pub async fn data_url(&self, asset: &MediaAsset) -> Result<String> {
+        crate::media::io::data_url(self, asset).await
+    }
+
+    /// Stream an asset's bytes without buffering uncached `Url` downloads.
+    pub async fn chunks(&self, asset: &MediaAsset) -> Result<TimedBodyStream> {
+        crate::media::io::chunks(self, asset).await
+    }
+
+    /// Materialize a `Url` asset into owned bytes before it expires; inline assets return as-is.
+    pub async fn materialize(&self, asset: &MediaAsset) -> Result<MediaAsset> {
+        crate::media::io::materialize(self, asset).await
+    }
+
+    /// Read a local file into an owned `Bytes` [`MediaAsset`].
+    pub async fn file(&self, path: impl AsRef<Path>) -> Result<MediaAsset> {
+        crate::media::io::file(path).await
+    }
+
+    /// Stream an asset's bytes into a file atomically via a temporary sibling file.
+    pub async fn write(&self, asset: &MediaAsset, path: impl AsRef<Path>) -> Result<()> {
+        crate::media::io::write(self, asset, path).await
+    }
+
     /// Compile a language [`Request`] into its exact wire [`HttpRequest`] and JSON body without sending it.
     pub fn compile_request(&self, request: &Request) -> Result<CompiledRequest> {
         validate_request(request)?;
@@ -87,6 +147,14 @@ impl Client {
                     "compile_request",
                     "Custom language APIs do not expose a compiled HTTP request",
                 ));
+            }
+            #[cfg(any(feature = "image", feature = "video"))]
+            _ => {
+                return Err(AiError::invalid_request(format!(
+                    "Expected a language model, got {:?} model `{}`",
+                    request.model.kind(),
+                    request.model.id()
+                )));
             }
         };
         compile_language_request(request, protocol)
@@ -110,6 +178,12 @@ impl Client {
                     .execute_stream(&request, compiled, &self.executor, timeouts, &options)
                     .await
             }
+            #[cfg(any(feature = "image", feature = "video"))]
+            _ => Err(AiError::invalid_request(format!(
+                "Expected a language model, got {:?} model `{}`",
+                request.model.kind(),
+                request.model.id()
+            ))),
         }
     }
 
@@ -167,6 +241,7 @@ pub struct ClientBuilder {
     transport: Option<Arc<dyn Transport>>,
     middlewares: Vec<Arc<dyn HttpMiddleware>>,
     websocket: Option<Arc<dyn WebSocketConnector>>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl ClientBuilder {
@@ -182,6 +257,12 @@ impl ClientBuilder {
 
     pub fn websocket_connector(mut self, connector: Arc<dyn WebSocketConnector>) -> Self {
         self.websocket = Some(connector);
+        self
+    }
+
+    /// Inject a custom [`Clock`] for deterministic polling, retry backoff, and URL expiry.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -204,6 +285,7 @@ impl ClientBuilder {
         Ok(Client {
             executor: RequestExecutor::new(transport, self.middlewares),
             websocket: self.websocket,
+            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
         })
     }
 }

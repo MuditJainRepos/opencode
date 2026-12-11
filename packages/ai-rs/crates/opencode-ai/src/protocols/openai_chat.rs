@@ -1232,6 +1232,9 @@ fn map_usage(value: &Value, metadata_key: &str) -> Option<Usage> {
         reasoning_tokens: reasoning,
         total_tokens: total,
         web_searches: None,
+        image: None,
+        audio: None,
+        video: None,
         cost: None,
         native: Some(native),
     })

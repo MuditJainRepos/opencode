@@ -17,7 +17,7 @@ workspace = true
 all-features = true
 
 [features]
-default = ["rustls-ring", "anthropic", "anthropic-compatible", "openai-compatible", "opencode"]
+default = ["rustls-ring", "anthropic", "anthropic-compatible", "openai-compatible", "opencode", "image", "video"]
 
 # Transport & TLS
 reqwest-transport = ["dep:reqwest"]
@@ -30,6 +30,10 @@ rustls-ring = [
 ]
 native-tls = ["reqwest-transport", "reqwest/native-tls"]
 websocket = []
+
+# Modalities
+image = []
+video = []
 
 # Protocols & Providers (parallel PRs add one feature per provider/protocol)
 anthropic = []

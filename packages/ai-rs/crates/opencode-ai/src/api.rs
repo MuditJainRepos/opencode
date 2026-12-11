@@ -129,6 +129,10 @@ pub type CustomStreamFn = Arc<dyn Fn(Request) -> Result<EventStream> + Send + Sy
 pub(crate) enum ApiImpl {
     Language(Arc<dyn LanguageProtocol>),
     CustomLanguage(CustomStreamFn),
+    #[cfg(feature = "image")]
+    Image(Arc<dyn crate::media::protocol::ImageRouteProtocol>),
+    #[cfg(feature = "video")]
+    Video(Arc<dyn crate::media::protocol::VideoRouteProtocol>),
 }
 
 /// Host-bound overrides attached to an [`Api`] via [`Api::with`].
@@ -138,6 +142,7 @@ pub struct ApiOverrides {
     pub path: Option<String>,
     pub auth: Option<AuthSource>,
     pub metadata_key: Option<String>,
+    pub config_error: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub query: BTreeMap<String, String>,
     pub http: HttpOptions,
@@ -179,6 +184,34 @@ impl Api {
             kind: ApiKind::Language,
             overrides: ApiOverrides::default(),
             implementation: ApiImpl::CustomLanguage(Arc::new(stream)),
+        }
+    }
+
+    /// Construct an image API backed by an [`ImageRouteProtocol`].
+    #[cfg(feature = "image")]
+    pub fn image(
+        name: impl Into<String>,
+        protocol: Arc<dyn crate::media::protocol::ImageRouteProtocol>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: ApiKind::Image,
+            overrides: ApiOverrides::default(),
+            implementation: ApiImpl::Image(protocol),
+        }
+    }
+
+    /// Construct a video API backed by a [`VideoRouteProtocol`].
+    #[cfg(feature = "video")]
+    pub fn video(
+        name: impl Into<String>,
+        protocol: Arc<dyn crate::media::protocol::VideoRouteProtocol>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: ApiKind::Video,
+            overrides: ApiOverrides::default(),
+            implementation: ApiImpl::Video(protocol),
         }
     }
 

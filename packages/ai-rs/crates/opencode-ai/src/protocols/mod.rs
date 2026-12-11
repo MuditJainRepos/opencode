@@ -1,11 +1,35 @@
-//! Pure wire protocol modules.
-//!
-//! Parallel PRs add one standalone file per protocol (e.g. `openai_responses.rs`,
-//! `anthropic_messages.rs`, `gemini.rs`, `bedrock_converse.rs`) and register a single
-//! `pub mod` line here.
+//! Wire protocols — each protocol lives in its own file so parallel PRs do not conflict.
 
+#[cfg(feature = "image")]
+pub mod alibaba_images;
 pub mod anthropic_messages;
 pub mod anthropic_threads;
+#[cfg(feature = "image")]
+pub mod cloudflare_workers_ai_images;
+#[cfg(feature = "image")]
+pub mod google_images;
+#[cfg(feature = "video")]
+pub mod google_interactions_video;
+#[cfg(feature = "image")]
+pub mod image_sizing;
+#[cfg(feature = "image")]
+pub mod meta_images;
+#[cfg(feature = "image")]
+pub mod minimax_images;
+#[cfg(feature = "video")]
+pub mod minimax_video;
 pub mod openai_chat;
+#[cfg(feature = "image")]
+pub mod openai_images;
+#[cfg(feature = "video")]
+pub mod openrouter_video;
 pub mod prepare;
+#[cfg(feature = "video")]
+pub mod seedance_video;
 pub mod shared;
+#[cfg(feature = "image")]
+pub mod xai_images;
+#[cfg(feature = "video")]
+pub mod xai_video;
+#[cfg(feature = "image")]
+pub mod zai_images;

@@ -4,6 +4,8 @@
 //! (`provider.model(id)` / `provider.model_with(id, definition)`). There is no public `Model::new`.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use crate::api::{Api, ApiKind};
 use crate::error::{AiError, AiErrorReason, Result};
@@ -12,8 +14,21 @@ use crate::schema::options::{
 };
 use crate::secret::Secret;
 
-/// How a provider authenticates outbound HTTP requests.
+/// Context passed to custom request-level authentication hooks.
 #[derive(Debug, Clone)]
+pub struct AuthContext<'a> {
+    pub provider: &'a str,
+    pub method: &'a str,
+    pub url: &'a str,
+    pub override_key: Option<&'a Secret>,
+}
+
+/// Custom auth resolver function producing an optional `(header_name, header_value)`.
+pub type CustomAuthFn =
+    Arc<dyn Fn(&AuthContext<'_>) -> Result<Option<(String, String)>> + Send + Sync>;
+
+/// How a provider authenticates outbound HTTP requests.
+#[derive(Clone)]
 pub enum AuthSource {
     /// Read the first non-empty environment variable in `env_vars` when a request is sent.
     Env {
@@ -27,8 +42,39 @@ pub enum AuthSource {
         header: String,
         prefix: Option<String>,
     },
+    /// Dynamic request-level authentication hook (e.g. host-dependent headers or OAuth tokens).
+    Custom(CustomAuthFn),
     /// Send no authentication header (e.g. local Ollama / vLLM).
     None,
+}
+
+impl fmt::Debug for AuthSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env {
+                env_vars,
+                header,
+                prefix,
+            } => f
+                .debug_struct("Env")
+                .field("env_vars", env_vars)
+                .field("header", header)
+                .field("prefix", prefix)
+                .finish(),
+            Self::Static {
+                secret,
+                header,
+                prefix,
+            } => f
+                .debug_struct("Static")
+                .field("secret", secret)
+                .field("header", header)
+                .field("prefix", prefix)
+                .finish(),
+            Self::Custom(_) => f.write_str("Custom(<fn>)"),
+            Self::None => f.write_str("None"),
+        }
+    }
 }
 
 impl AuthSource {
@@ -62,7 +108,7 @@ impl AuthSource {
         }
     }
 
-    /// Header-based API key (e.g. `x-api-key`) with an explicit credential.
+    /// Header-based API key (e.g. `x-api-key`, `x-goog-api-key`, or `api-key`) with an explicit credential.
     pub fn header(header: impl Into<String>, secret: impl Into<Secret>) -> Self {
         Self::Static {
             secret: secret.into(),
@@ -71,6 +117,12 @@ impl AuthSource {
         }
     }
 
+    /// Custom request-level authentication resolver.
+    pub fn custom(
+        f: impl Fn(&AuthContext<'_>) -> Result<Option<(String, String)>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Custom(Arc::new(f))
+    }
     /// Resolve the `(header_name, header_value)` pair to attach to a request, honoring any
     /// per-request `api_key` override.
     pub fn resolve(
@@ -78,8 +130,22 @@ impl AuthSource {
         provider: &str,
         override_key: Option<&Secret>,
     ) -> Result<Option<(String, String)>> {
+        self.resolve_with_context(&AuthContext {
+            provider,
+            method: "POST",
+            url: "",
+            override_key,
+        })
+    }
+
+    /// Resolve authentication headers with full request method & URL context.
+    pub fn resolve_with_context(
+        &self,
+        context: &AuthContext<'_>,
+    ) -> Result<Option<(String, String)>> {
         match self {
-            Self::None => match override_key {
+            Self::Custom(f) => f(context),
+            Self::None => match context.override_key {
                 Some(key) => Ok(Some((
                     "authorization".into(),
                     format!("Bearer {}", key.expose()),
@@ -91,9 +157,12 @@ impl AuthSource {
                 header,
                 prefix,
             } => {
-                let raw = override_key.unwrap_or(secret).expose();
+                let raw = context.override_key.unwrap_or(secret).expose();
                 if raw.trim().is_empty() {
-                    return Err(missing_auth_error(provider, "Explicit API key is empty"));
+                    return Err(missing_auth_error(
+                        context.provider,
+                        "Explicit API key is empty",
+                    ));
                 }
                 let value = match prefix {
                     Some(p) => format!("{p}{raw}"),
@@ -106,10 +175,13 @@ impl AuthSource {
                 header,
                 prefix,
             } => {
-                let raw = if let Some(key) = override_key {
+                let raw = if let Some(key) = context.override_key {
                     let v = key.expose();
                     if v.trim().is_empty() {
-                        return Err(missing_auth_error(provider, "Explicit API key is empty"));
+                        return Err(missing_auth_error(
+                            context.provider,
+                            "Explicit API key is empty",
+                        ));
                     }
                     v.to_owned()
                 } else {
@@ -118,9 +190,10 @@ impl AuthSource {
                         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
                         .ok_or_else(|| {
                             missing_auth_error(
-                                provider,
+                                context.provider,
                                 format!(
-                                    "Missing API key for provider `{provider}` (checked: {})",
+                                    "Missing API key for provider `{}` (checked: {})",
+                                    context.provider,
                                     env_vars.join(", ")
                                 ),
                             )
@@ -273,6 +346,7 @@ impl Model {
 pub struct Provider {
     id: String,
     base_url: Option<String>,
+    base_url_override: bool,
     auth: AuthSource,
     metadata_key: Option<String>,
     apis: BTreeMap<ApiKind, Vec<Api>>,
@@ -317,7 +391,7 @@ impl Provider {
                     prefix,
                 }
             }
-            AuthSource::None => AuthSource::bearer(secret),
+            AuthSource::Custom(_) | AuthSource::None => AuthSource::bearer(secret),
         };
         self
     }
@@ -325,6 +399,12 @@ impl Provider {
     /// Return a modified copy authenticating with an explicit `Authorization: Bearer <token>`.
     pub fn auth_token(mut self, token: impl Into<Secret>) -> Self {
         self.auth = AuthSource::bearer(token);
+        self
+    }
+
+    /// Return a modified copy with an explicit [`AuthSource`].
+    pub fn auth(mut self, auth: AuthSource) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -337,6 +417,7 @@ impl Provider {
     /// Return a modified copy overriding `base_url`.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
+        self.base_url_override = true;
         self
     }
 
@@ -378,6 +459,36 @@ impl Provider {
         definition: ModelDefinition,
     ) -> Result<Model> {
         self.model_for_kind(ApiKind::Language, model_id, definition)
+    }
+
+    /// Build an image [`Model`] on this provider's default image API.
+    pub fn image(&self, model_id: impl Into<String>) -> Model {
+        self.model_for_kind(ApiKind::Image, model_id, ModelDefinition::default())
+            .expect("provider serves a valid image API")
+    }
+
+    /// Build an image [`Model`] selecting an explicit API name and/or overrides.
+    pub fn image_with(
+        &self,
+        model_id: impl Into<String>,
+        definition: ModelDefinition,
+    ) -> Result<Model> {
+        self.model_for_kind(ApiKind::Image, model_id, definition)
+    }
+
+    /// Build a video [`Model`] on this provider's default video API.
+    pub fn video(&self, model_id: impl Into<String>) -> Model {
+        self.model_for_kind(ApiKind::Video, model_id, ModelDefinition::default())
+            .expect("provider serves a valid video API")
+    }
+
+    /// Build a video [`Model`] selecting an explicit API name and/or overrides.
+    pub fn video_with(
+        &self,
+        model_id: impl Into<String>,
+        definition: ModelDefinition,
+    ) -> Result<Model> {
+        self.model_for_kind(ApiKind::Video, model_id, definition)
     }
 
     /// Build a [`Model`] for any [`ApiKind`] served by this provider.
@@ -443,10 +554,23 @@ impl Provider {
         deep_merge_json(&mut native_defaults, self.native_defaults.clone());
         deep_merge_json(&mut native_defaults, definition.native_defaults);
 
-        let base_url = self
-            .base_url
-            .clone()
-            .or_else(|| api.overrides.base_url.clone());
+        if let Some(msg) = &api.overrides.config_error {
+            return Err(AiError::new(AiErrorReason::ProviderConfiguration {
+                message: msg.clone(),
+                provider: self.id.clone(),
+            }));
+        }
+
+        let base_url = if self.base_url_override {
+            self.base_url
+                .clone()
+                .or_else(|| api.overrides.base_url.clone())
+        } else {
+            api.overrides
+                .base_url
+                .clone()
+                .or_else(|| self.base_url.clone())
+        };
         let metadata_key = api
             .overrides
             .metadata_key
@@ -455,6 +579,8 @@ impl Provider {
             .unwrap_or_else(|| self.id.clone());
 
         let auth = match (&api.overrides.auth, &self.auth) {
+            (Some(AuthSource::Custom(custom)), _) => AuthSource::Custom(custom.clone()),
+            (_, AuthSource::Custom(custom)) => AuthSource::Custom(custom.clone()),
             (Some(api_auth), AuthSource::Static { secret, .. }) => match api_auth {
                 AuthSource::Env { header, prefix, .. }
                 | AuthSource::Static { header, prefix, .. } => AuthSource::Static {
@@ -462,6 +588,7 @@ impl Provider {
                     header: header.clone(),
                     prefix: prefix.clone(),
                 },
+                AuthSource::Custom(custom) => AuthSource::Custom(custom.clone()),
                 AuthSource::None => AuthSource::None,
             },
             (Some(_), AuthSource::None) => AuthSource::None,
@@ -484,6 +611,7 @@ impl Provider {
                     header: header.clone(),
                     prefix: prefix.clone(),
                 },
+                AuthSource::Custom(custom) => AuthSource::Custom(custom.clone()),
                 AuthSource::None => AuthSource::None,
             },
             (None, _) => self.auth.clone(),
@@ -590,6 +718,7 @@ impl ProviderBuilder {
         Ok(Provider {
             id: self.id,
             base_url: self.base_url,
+            base_url_override: false,
             auth: self.auth,
             metadata_key: self.metadata_key,
             apis: self.apis,

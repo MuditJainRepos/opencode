@@ -266,6 +266,8 @@ pub enum AiErrorReason {
         message: String,
         state: JobIncompleteState,
         job_id: String,
+        body: Option<String>,
+        http: Option<HttpContext>,
     },
 }
 
@@ -318,11 +320,11 @@ impl AiErrorReason {
             | Self::Provider { http, .. }
             | Self::InvalidOutput { http, .. }
             | Self::Timeout { http, .. }
-            | Self::Network { http, .. } => http.as_ref(),
+            | Self::Network { http, .. }
+            | Self::JobIncomplete { http, .. } => http.as_ref(),
             Self::Unsupported { .. }
             | Self::ProviderConfiguration { .. }
-            | Self::Incomplete { .. }
-            | Self::JobIncomplete { .. } => None,
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -340,11 +342,11 @@ impl AiErrorReason {
             | Self::Provider { body, .. }
             | Self::InvalidOutput { body, .. }
             | Self::Timeout { body, .. }
-            | Self::Network { body, .. } => body.as_deref(),
+            | Self::Network { body, .. }
+            | Self::JobIncomplete { body, .. } => body.as_deref(),
             Self::Unsupported { .. }
             | Self::ProviderConfiguration { .. }
-            | Self::Incomplete { .. }
-            | Self::JobIncomplete { .. } => None,
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -442,6 +444,34 @@ impl AiError {
 
     pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Self {
         self.0.source = Some(Box::new(source));
+        self
+    }
+
+    /// Attach HTTP response context to this error if it does not already carry one.
+    pub fn with_http_context(mut self, context: HttpContext) -> Self {
+        match &mut self.0.reason {
+            AiErrorReason::RateLimit { http, .. }
+            | AiErrorReason::QuotaExceeded { http, .. }
+            | AiErrorReason::ContextOverflow { http, .. }
+            | AiErrorReason::PayloadTooLarge { http, .. }
+            | AiErrorReason::MediaLimit { http, .. }
+            | AiErrorReason::InvalidReasoning { http, .. }
+            | AiErrorReason::InvalidRequest { http, .. }
+            | AiErrorReason::Authentication { http, .. }
+            | AiErrorReason::ContentFilter { http, .. }
+            | AiErrorReason::Provider { http, .. }
+            | AiErrorReason::InvalidOutput { http, .. }
+            | AiErrorReason::Timeout { http, .. }
+            | AiErrorReason::Network { http, .. }
+            | AiErrorReason::JobIncomplete { http, .. } => {
+                if http.is_none() {
+                    *http = Some(context);
+                }
+            }
+            AiErrorReason::Unsupported { .. }
+            | AiErrorReason::ProviderConfiguration { .. }
+            | AiErrorReason::Incomplete { .. } => {}
+        }
         self
     }
 

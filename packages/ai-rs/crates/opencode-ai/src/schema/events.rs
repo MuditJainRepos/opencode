@@ -40,6 +40,14 @@ pub struct VideoMeter {
     pub seconds: Option<f64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MediaFlow<M> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<M>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<M>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UsageCostSource {
@@ -87,6 +95,12 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
     #[serde(rename = "webSearches", skip_serializing_if = "Option::is_none")]
     pub web_searches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<MediaFlow<ImageMeter>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<MediaFlow<AudioMeter>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<MediaFlow<VideoMeter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<UsageCost>,
     #[serde(skip_serializing_if = "Option::is_none")]

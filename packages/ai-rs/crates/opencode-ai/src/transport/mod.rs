@@ -211,9 +211,41 @@ pub struct ExecutedResponse {
     pub body: TimedBodyStream,
 }
 
+impl ExecutedResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn http_context(&self) -> HttpContext {
+        HttpContext {
+            url: self.url.clone(),
+            status: self.status,
+            headers: self.headers.clone(),
+        }
+    }
+
+    /// Consume the response body into owned bytes, enforcing chunk/total timeouts.
+    pub async fn bytes(mut self) -> Result<Bytes> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            buf.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(buf))
+    }
+
+    /// Consume the response body into a UTF-8 string, enforcing chunk/total timeouts.
+    pub async fn text(self) -> Result<String> {
+        let bytes = self.bytes().await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
 impl std::fmt::Debug for ExecutedResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutedResponse")
+            .field("url", &self.url)
             .field("status", &self.status)
             .field("headers", &self.headers)
             .finish_non_exhaustive()
