@@ -80,6 +80,18 @@ impl AuthSource {
         }
     }
 
+    /// Custom header with `Bearer <key>` prefix (e.g. `cf-aig-authorization`) loaded from env vars.
+    pub fn header_bearer_env(
+        header: impl Into<String>,
+        env_vars: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::Env {
+            env_vars: env_vars.into_iter().map(Into::into).collect(),
+            header: header.into().to_ascii_lowercase(),
+            prefix: Some("Bearer ".into()),
+        }
+    }
+
     /// Header-based API key (e.g. `x-api-key`) with an explicit credential.
     pub fn header(header: impl Into<String>, secret: impl Into<Secret>) -> Self {
         Self::Static {
@@ -353,7 +365,8 @@ impl Model {
 #[derive(Debug, Clone)]
 pub struct Provider {
     id: String,
-    base_url: Option<String>,
+    default_base_url: Option<String>,
+    base_url_override: Option<String>,
     auth: AuthSource,
     metadata_key: Option<String>,
     apis: BTreeMap<ApiKind, Vec<Api>>,
@@ -413,9 +426,15 @@ impl Provider {
         self
     }
 
-    /// Return a modified copy overriding `base_url`.
+    /// Return a modified copy overriding `base_url` across every API served by this provider.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = Some(base_url.into());
+        self.base_url_override = Some(base_url.into());
+        self
+    }
+
+    /// Return a modified copy merging default provider-native options sent on every request.
+    pub fn native_defaults(mut self, defaults: NativeOptions) -> Self {
+        deep_merge_json(&mut self.native_defaults, defaults);
         self
     }
 
@@ -539,16 +558,24 @@ impl Provider {
 
         let http = self.http.merge(&api.overrides.http).merge(&definition.http);
 
+        let id: String = model_id.into();
+        let api_capabilities = match &api.overrides.model_capabilities {
+            Some(resolve) => merge_capabilities(&api.overrides.capabilities, &resolve(&id)),
+            None => api.overrides.capabilities.clone(),
+        };
+        let api_compatibility = match &api.overrides.model_compatibility {
+            Some(resolve) => merge_compatibility(&api.overrides.compatibility, &resolve(&id)),
+            None => api.overrides.compatibility.clone(),
+        };
+
         let capabilities = merge_capabilities(
-            &merge_capabilities(&api.overrides.capabilities, &self.capabilities),
+            &merge_capabilities(&api_capabilities, &self.capabilities),
             &definition.capabilities,
         );
         let compatibility = merge_compatibility(
-            &merge_compatibility(&api.overrides.compatibility, &self.compatibility),
+            &merge_compatibility(&api_compatibility, &self.compatibility),
             &definition.compatibility,
         );
-
-        let id = model_id.into();
 
         let mut native_defaults = api.overrides.native_defaults.clone();
         if let Some(resolver) = &api.overrides.native_defaults_fn {
@@ -557,10 +584,14 @@ impl Provider {
         deep_merge_json(&mut native_defaults, self.native_defaults.clone());
         deep_merge_json(&mut native_defaults, definition.native_defaults);
 
-        let base_url = match (&self.base_url, &api.overrides.base_url_fn) {
+        let base_url = match (&self.base_url_override, &api.overrides.base_url_fn) {
             (Some(explicit), _) => Some(explicit.clone()),
             (None, Some(resolver)) => Some(resolver(&id)?),
-            (None, None) => api.overrides.base_url.clone(),
+            (None, None) => api
+                .overrides
+                .base_url
+                .clone()
+                .or_else(|| self.default_base_url.clone()),
         };
         let metadata_key = api
             .overrides
@@ -717,7 +748,8 @@ impl ProviderBuilder {
         }
         Ok(Provider {
             id: self.id,
-            base_url: self.base_url,
+            default_base_url: self.base_url,
+            base_url_override: None,
             auth: self.auth,
             metadata_key: self.metadata_key,
             apis: self.apis,
@@ -755,6 +787,10 @@ fn merge_capabilities(base: &Capabilities, overlay: &Capabilities) -> Capabiliti
         temperature: overlay.temperature.or(base.temperature),
         top_p: overlay.top_p.or(base.top_p),
         top_k: overlay.top_k.or(base.top_k),
+        freeform_tools: overlay
+            .freeform_tools
+            .clone()
+            .or_else(|| base.freeform_tools.clone()),
     }
 }
 
@@ -771,6 +807,9 @@ fn merge_compatibility(base: &Compatibility, overlay: &Compatibility) -> Compati
         require_assistant_content: overlay
             .require_assistant_content
             .or(base.require_assistant_content),
+        require_assistant_after_tool: overlay
+            .require_assistant_after_tool
+            .or(base.require_assistant_after_tool),
         zai_tool_stream: overlay.zai_tool_stream.or(base.zai_tool_stream),
         media_input: overlay.media_input.or(base.media_input),
     }

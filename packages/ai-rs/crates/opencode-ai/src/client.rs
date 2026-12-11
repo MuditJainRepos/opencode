@@ -381,6 +381,11 @@ fn compile_language_request(
     for (k, v) in protocol.fixed_headers() {
         http_request.set_header(*k, *v);
     }
+    if let Some(resolve_headers) = &request.model.api().overrides.request_headers {
+        for (k, v) in resolve_headers(&resolved) {
+            http_request.set_header(k, v);
+        }
+    }
     for (k, v) in request.model.headers() {
         http_request.set_header(k.clone(), v.clone());
     }

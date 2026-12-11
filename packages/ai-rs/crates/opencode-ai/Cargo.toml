@@ -23,8 +23,23 @@ default = [
   "anthropic",
   "anthropic-compatible",
   "azure",
+  "cerebras",
+  "cloudflare-ai-gateway",
+  "cloudflare-workers-ai",
+  "cohere",
+  "deepinfra",
+  "deepseek",
+  "digitalocean",
+  "fireworks",
+  "groq",
+  "mistral",
   "openai-compatible",
   "opencode",
+  "openrouter",
+  "togetherai",
+  "venice",
+  "vercel-ai-gateway",
+  "xai",
   "embedding",
   "decision",
 ]
@@ -52,9 +67,24 @@ anthropic = []
 anthropic-compatible = []
 azure = ["anthropic", "openai-compatible"]
 baseten = ["openai-compatible", "decision"]
+cerebras = []
+cloudflare-ai-gateway = []
+cloudflare-workers-ai = []
+cohere = []
+deepinfra = []
+deepseek = []
+digitalocean = []
+fireworks = []
+groq = []
+mistral = []
 openai-compatible = []
 opencode = ["anthropic", "openai-compatible"]
+openrouter = []
+togetherai = []
 typesafe-ai = ["decision"]
+venice = []
+vercel-ai-gateway = []
+xai = []
 
 [dependencies]
 base64.workspace = true
